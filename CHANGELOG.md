@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.3.1 (2026-12-10)
+### Fixed
+- **Beacon dot could not be moved after the Windows screen saver** (e.g. in the morning): Windows loses the "button pressed" event for the dot. The dot now notices the held button by itself and can be moved on the first try
+- **Memory growth in long sessions** (about 10 MB per hour with audio meters on, from the ATEM library): the ATEM connection is quietly renewed every 3 hours while nothing is recording, which gives the memory back. Never during a recording or an interview; invisible on screen
+- **Settings were cut off in a small window**: the ⚙ settings now scroll, so every button (e.g. "Open logs") can be reached. In a very small window the recording status stays large while ⚙ is open, and the interview bar, warnings and meters hide until ⚙ is closed
+- The beacon dot is checked every 15 s and replaced if it doesn't answer; dragging can no longer get stuck (30 s safety limit)
+- A new dot window on a monitor with different scaling no longer lands a few pixels off
+
+### Changed
+- `MEM` log lines show memory per part of the app and are written 5 minutes after start, then every 30 minutes
+- Beacon dot moves and recoveries, connection refreshes and system events (sleep, wake, lock, unlock, monitor added/removed) are written to the log
+- Detailed beacon dot logging for troubleshooting (setting `dotDiagnostics`, off by default)
+- Smoke test checks the quiet connection refresh
+
 ## 0.3.0 (2026-11-28)
 ### Added
 - **Beacon dot**: a small always-on-top status dot you drag next to your guest's video (red = recording, yellow = warning, blue = cursor, flashing = stopped). Click it to bring the app to the front; size in ⚙; it never moves or resizes by itself

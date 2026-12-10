@@ -1,11 +1,12 @@
 // Recording Monitor for ATEM - main process
 // Connects to the ATEM, watches recording status, decides alerts, writes an event log.
-const { app, BrowserWindow, ipcMain, shell, powerSaveBlocker, screen, dialog, session, net } = require('electron')
+const { app, BrowserWindow, ipcMain, shell, powerSaveBlocker, powerMonitor, screen, dialog, session, net } = require('electron')
 const path = require('path')
 const fs = require('fs')
 const { Atem } = require('atem-connection')
 const { createBeacon } = require('./beacon')
 const { createFrame } = require('./frame')
+const { createBeaconCheck } = require('./beacon-check')
 
 // ---------- Constants (values from the ATEM protocol) ----------
 const REC_STATE = { 0: 'idle', 1: 'recording', 128: 'stopping' }
@@ -26,6 +27,11 @@ const AUDIO_NAMES = { 1: 'HDMI 1', 2: 'HDMI 2', 3: 'HDMI 3', 4: 'HDMI 4', 1301: 
 // ---------- Settings ----------
 const DEFAULT_SETTINGS = {
   ip: '192.168.0.40',
+  // fresh dot window every 3 h while idle and after wake/unlock/monitor change. Off: not needed, the dot
+  // repairs itself when Windows loses a mouse press (after the screen saver)
+  beaconAutoRenew: false,
+  // detailed beacon dot logging + the Windows dot check (a PowerShell helper). Only for hunting dot problems
+  dotDiagnostics: false,
   alwaysOnTop: false,
   bounds: { width: 900, height: 900 },
   lowDiskWarnMinutes: 30,
@@ -466,9 +472,40 @@ function updateWarnings() {
 const CONNECTION_GRACE_MS = 2000
 let disconnectTimer = null
 let disconnectedAt = null
-function connectAtem() {
+// Memory housekeeping: the ATEM library (atem-connection 3.11 / threadedclass 1.4, single-thread mode) leaves a
+// little memory behind for every packet - about 10 MB per hour with audio meters on. A new connection gives it
+// back. So the connection is quietly rebuilt every few hours, but ONLY while nothing is recording.
+const REFRESH_AFTER_MS = (Number(process.env.ATEM_ALERT_REFRESH_MIN) || 180) * 60 * 1000
+let atemCreatedAt = Date.now()
+let refreshPending = null // timer: the refreshed connection must be back within 10 s
+function refreshConnectionIfIdle() {
+  const idle = st.connection === 'connected' && st.rec.state === 'idle' && st.interview.state !== 'running' && !st.alarm
+  if (!idle || refreshPending || Date.now() - atemCreatedAt < REFRESH_AFTER_MS) return
+  log('CONN', 'Refreshing the ATEM connection (memory housekeeping, nothing is recording)')
+  connectAtem({ quiet: true })
+  // the dot gets a fresh window too, but later: doing both at once sometimes made the new ATEM
+  // connection drop for a few seconds
+  setTimeout(() => {
+    if (beacon && settings.beaconAutoRenew && st.rec.state === 'idle' && !st.alarm) beacon.renew('housekeeping')
+  }, 30000)
+  refreshPending = setTimeout(() => {
+    refreshPending = null
+    if (st.connection !== 'connected') return
+    // the new connection didn't come up: show it like any other lost connection
+    log('CONN', 'Refreshed connection did not come back within 10 s')
+    st.connection = 'disconnected'
+    st.rec.state = 'unknown'
+    prevRecState = 'unknown'
+    updateWarnings()
+    publish()
+  }, 10000)
+}
+function connectAtem({ quiet = false } = {}) {
   clearTimeout(disconnectTimer)
   disconnectTimer = null
+  clearTimeout(refreshPending)
+  refreshPending = null
+  atemCreatedAt = Date.now()
   if (atem) {
     try {
       atem.removeAllListeners()
@@ -476,13 +513,20 @@ function connectAtem() {
       atem.destroy?.().catch?.(() => {})
     } catch {}
   }
-  st.connection = 'connecting'
+  // quiet (housekeeping refresh): the screen keeps showing "connected" - the new connection is up in ~0.1 s
+  if (!quiet) {
+    st.connection = 'connecting'
+    publish()
+  }
   prevRecState = null
-  publish()
   atem = new Atem({ disableMultithreaded: true })
   atem.on('error', (e) => log('ERROR', 'ATEM library error: ' + e))
 
   atem.on('connected', async () => {
+    if (refreshPending) {
+      clearTimeout(refreshPending)
+      refreshPending = null
+    }
     if (disconnectTimer) {
       // the connection was only interrupted briefly (the ATEM does this e.g. when a recording starts)
       clearTimeout(disconnectTimer)
@@ -622,8 +666,33 @@ function shiftTimestamps(jump) {
 }
 
 // Periodic jobs
+// memory per process: { total, main, page, beacon, frame, gpu, other } in MB, plus the main JS heap
+function memoryByPart() {
+  const pidOf = (w) => (w && !w.isDestroyed() ? w.webContents.getOSProcessId() : -1)
+  const pagePid = pidOf(win)
+  const beaconPid = beacon ? beacon.pid() : -1
+  const r = { total: 0, main: 0, page: 0, beacon: 0, frame: 0, gpu: 0, other: 0 }
+  for (const m of app.getAppMetrics()) {
+    const mb = (m.memory?.workingSetSize || 0) / 1024
+    r.total += mb
+    if (m.type === 'Browser') r.main += mb
+    else if (m.pid === pagePid) r.page += mb
+    else if (m.pid === beaconPid) r.beacon += mb
+    else if (m.type === 'GPU') r.gpu += mb
+    else if (m.type === 'Tab') r.frame += mb
+    else r.other += mb
+  }
+  for (const k in r) r[k] = Math.round(r[k])
+  r.mainHeap = Math.round(process.memoryUsage().heapUsed / 1048576)
+  return r
+}
+function logMemory() {
+  const r = memoryByPart()
+  log('MEM', `App memory ${r.total} MB (main ${r.main}, page ${r.page}, beacon ${r.beacon}, gpu ${r.gpu}, other ${r.other + r.frame}; main heap ${r.mainHeap} MB)`)
+}
 function startTimers() {
   setInterval(checkCursor, 1000) // once per second is plenty; reading the cursor position is very cheap
+  setInterval(refreshConnectionIfIdle, Math.min(10 * 60 * 1000, REFRESH_AFTER_MS / 2))
   // audio levels -> UI (latest value per channel)
   setInterval(() => {
     if (Object.keys(levelsBuffer).length) {
@@ -653,10 +722,15 @@ function startTimers() {
     if (Math.abs(jump) > 1500) shiftTimestamps(jump)
   }, 1000)
   // memory use to the log every 30 min (to spot leaks in long sessions)
-  setInterval(() => {
-    const total = app.getAppMetrics().reduce((s, m) => s + (m.memory?.workingSetSize || 0), 0)
-    log('MEM', `App memory ${Math.round(total / 1024)} MB (main heap ${Math.round(process.memoryUsage().heapUsed / 1048576)} MB)`)
-  }, 30 * 60 * 1000)
+  // (per part of the app, so the log shows WHICH part grows: main, page, beacon, gpu …)
+  setTimeout(logMemory, 5 * 60 * 1000)
+  // tests: ATEM_ALERT_MEMLOG=<seconds> logs the main heap after a full clean-up (needs --js-flags=--expose-gc)
+  if (process.env.ATEM_ALERT_MEMLOG && global.gc)
+    setInterval(() => {
+      global.gc()
+      log('MEMTEST', `heap ${(process.memoryUsage().heapUsed / 1048576).toFixed(1)} MB, rss ${Math.round(process.memoryUsage().rss / 1048576)} MB`)
+    }, Number(process.env.ATEM_ALERT_MEMLOG) * 1000)
+  setInterval(logMemory, 30 * 60 * 1000)
   // heartbeat to the log while recording (helps reconstructing what happened)
   setInterval(() => {
     if (st.rec.state === 'recording')
@@ -813,9 +887,10 @@ function createWindow() {
     saveSettings,
     layoutKey,
     log,
+    diag: () => !!settings.dotDiagnostics,
     // click on the dot: bring this window to the front
     onClick: () => {
-      if (!win || win.isDestroyed()) return
+      if (!win || win.isDestroyed() || process.env.ATEM_ALERT_BACKGROUND) return
       if (win.isMinimized()) win.restore()
       win.show()
       win.moveTop()
@@ -831,6 +906,61 @@ function createWindow() {
   })
   screen.on('display-added', beacon.onDisplaysChanged)
   screen.on('display-removed', beacon.onDisplaysChanged)
+
+  // Computer idle / back in use. Windows turns the monitors off after a set idle time, and the dot
+  // has stopped reacting to clicks after nights - this marks roughly when the screens went off and on.
+  const IDLE_MIN = Number(process.env.ATEM_ALERT_IDLE_MIN) || 10
+  let idleSince = 0
+  setInterval(() => {
+    if (!settings.dotDiagnostics) return
+    const idleSec = powerMonitor.getSystemIdleTime()
+    if (!idleSince && idleSec >= IDLE_MIN * 60) {
+      idleSince = Date.now() - idleSec * 1000
+      log('APP', `No keyboard/mouse use for ${Math.round(idleSec / 60)} min (screens may switch off now)`)
+      beacon.requestState('computer idle')
+    } else if (idleSince && idleSec < 60) {
+      log('APP', `Computer in use again after ${Math.round((Date.now() - idleSince) / 60000)} min idle`)
+      idleSince = 0
+      setTimeout(() => beacon.requestState('computer in use again'), 3000)
+    }
+  }, process.env.ATEM_ALERT_IDLE_MIN ? 5000 : 60000)
+
+  // Windows: every minute ask Windows which window would get a click on the dot, log when it isn't the dot
+  // (diagnostics only - off unless settings.dotDiagnostics)
+  const beaconCheck = !settings.dotDiagnostics ? null : createBeaconCheck({
+    log,
+    dir: app.getPath('userData'),
+    target: () => {
+      const b = beacon.bounds()
+      if (!b || beacon.dragging()) return null
+      const c = screen.dipToScreenPoint({ x: b.x + b.width / 2, y: b.y + b.height / 2 })
+      return { hwnd: beacon.hwnd(), x: c.x, y: c.y }
+    },
+  })
+  win.on('closed', () => beaconCheck?.stop())
+
+  // After sleep, screen lock or a monitor change Windows can leave the dot visible but deaf to the
+  // mouse - give it a fresh window (same place, same size). These events are also logged for diagnosis.
+  let renewTimer = null
+  const renewBeaconSoon = (reason) => {
+    clearTimeout(renewTimer)
+    if (settings.beaconAutoRenew) renewTimer = setTimeout(() => beacon.renew(reason), 2000)
+  }
+  for (const ev of ['suspend', 'resume', 'lock-screen', 'unlock-screen']) {
+    powerMonitor.on(ev, () => {
+      log('APP', 'System event: ' + ev)
+      if (ev === 'resume' || ev === 'unlock-screen') {
+        renewBeaconSoon(ev)
+        setTimeout(() => beacon.requestState('after ' + ev), 3000)
+      }
+    })
+  }
+  for (const ev of ['display-added', 'display-removed']) {
+    screen.on(ev, () => {
+      log('APP', 'System event: ' + ev + ' (' + screen.getAllDisplays().length + ' monitors)')
+      renewBeaconSoon(ev)
+    })
+  }
 
   // Crash recovery: if the display part crashes or hangs, reload it (the ATEM watching keeps running)
   win.webContents.on('render-process-gone', (_e, d) => {
@@ -904,6 +1034,7 @@ ipcMain.on('setBeacon', (_e, v) => {
   settings.beacon = !!v
   saveSettings()
   if (settings.beacon) beacon.open()
+  else if (settings.dotDiagnostics) beacon.dumpThenClose()
   else beacon.close()
   log('APP', 'Beacon dot ' + (settings.beacon ? 'on' : 'off'))
   publish()
@@ -1197,6 +1328,8 @@ app.on('window-all-closed', () => {
 // ---------- Test hooks (only for tools/smoke-test.js; they don't exist in normal use) ----------
 if (process.env.ATEM_ALERT_TEST_HOOKS === '1') {
   global.__testHooks = {
+    renewBeacon: (r) => beacon.renew(r || 'test'),
+    beaconBounds: () => beacon.bounds(),
     state: () => JSON.parse(JSON.stringify({ ...st, settings }, (k, v) => (typeof v === 'bigint' ? v.toString() : v))),
     sessionFile: () => sessionFile,
     logDir: () => logDir(),
@@ -1209,10 +1342,15 @@ if (process.env.ATEM_ALERT_TEST_HOOKS === '1') {
     cursorPoint: () => screen.getCursorScreenPoint(),
     beaconLevel: () => (beacon && beacon.isOpen() ? beaconLevel() : 'closed'),
     frameCount: () => (frame ? frame.count() : 0),
+    refreshNow: () => {
+      atemCreatedAt = 0
+      refreshConnectionIfIdle()
+    },
     displays: () => screen.getAllDisplays().map((d) => d.workArea),
     winBounds: () => win.getBounds(),
     setWinBounds: (b) => win.setBounds(b),
     cpuPercent: () => app.getAppMetrics().reduce((sum, m) => sum + (m.cpu?.percentCPUUsage || 0), 0),
+    memoryByPart: () => memoryByPart(),
     memoryMB: () => Math.round(app.getAppMetrics().reduce((sum, m) => sum + (m.memory?.workingSetSize || 0), 0) / 1024),
     quit: () => {
       quitConfirmed = true

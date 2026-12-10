@@ -398,6 +398,15 @@ async function main() {
     const back2 = await waitFor(async () => (await app.statusClass()) === 'st-idle', 12000)
     check('Correct IP → connected again', !!back2)
 
+    section('Memory housekeeping (quiet connection refresh while idle)')
+    await app.ev(`window.__classes = new Set(); window.__watch = setInterval(() => window.__classes.add(document.getElementById('status').className), 10)`)
+    await app.hook('refreshNow()')
+    await sleep(2500)
+    const seenR = await app.ev('[...window.__classes]')
+    await app.ev('clearInterval(window.__watch)')
+    check('Refresh reconnects without any visible change', seenR.length === 1 && seenR[0] === 'st-idle' && app.out.includes('Refreshing the ATEM connection'), seenR.join(', '))
+    check('Still connected after the refresh', (await app.text('connInfo')).startsWith('●'), await app.text('connInfo'))
+
     section('Crash recovery')
     app.page.call('Page.crash').catch(() => {})
     await sleep(3500)

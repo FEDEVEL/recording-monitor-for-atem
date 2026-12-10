@@ -129,3 +129,21 @@ button:hover { background: #444; }
   #statusSub { display: none; }
   #ivInfo { display: none; }
 }
+
+/* ---------- Settings open in a small window ---------- */
+/* The status keeps its full height (it must stay readable); only the settings scroll, in the space left */
+footer { display: flex; flex-direction: column; }
+#info { flex: 0 0 auto; }
+#settingsPanel { flex: 0 1 auto; min-height: 0; overflow-y: auto; scrollbar-color: #666 transparent; }
+#app:has(#settingsPanel:not([hidden])) #status { flex-shrink: 0; }
+#app:has(#settingsPanel:not([hidden])) footer { flex-shrink: 1; min-height: 0; }
+@media (max-height: 480px) {
+  #app:has(#settingsPanel:not([hidden])) #meters { display: none; } /* room for the settings */
+}
+/* tiny window: only a big status and the settings (a warning still shows as yellow status, an alarm flashes) */
+@media (max-height: 330px) {
+  #app:has(#settingsPanel:not([hidden])) :is(#interview, #warnings) { display: none; }
+  #app:has(#settingsPanel:not([hidden])) #status { min-height: 36vh; }
+  #app:has(#settingsPanel:not([hidden])) #statusMain { font-size: clamp(18px, min(8.5vw, 20vh), 56px); }
+  #app:has(#settingsPanel:not([hidden])) #timer { font-size: clamp(16px, min(6vw, 12vh), 40px); }
+}

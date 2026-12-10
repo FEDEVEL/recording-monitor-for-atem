@@ -13,7 +13,7 @@
 <p align="center">
   <img src="https://img.shields.io/badge/platform-Windows%20%7C%20macOS-blue" alt="Platform: Windows | macOS">
   <img src="https://img.shields.io/badge/license-CC%20BY--NC--SA%204.0-lightgrey" alt="License: CC BY-NC-SA 4.0">
-  <img src="https://img.shields.io/badge/version-0.3.0-green" alt="Version 0.3.0">
+  <img src="https://img.shields.io/badge/version-0.3.1-green" alt="Version 0.3.1">
 </p>
 
 <p align="center">
@@ -228,12 +228,17 @@ status, alarms, and a heartbeat every minute while recording. Old files are dele
 | No sound | Volume slider in ⚙, the computer's output device and volume. Try **Test alerts ▾** |
 | Window not visible | Start the app again: it brings the existing window to the front |
 | A recording stopped and you want to know why | **⚙ → Open logs**, look at the lines around the stop (`REC`, `ALARM`, `WARN`, `CONN`) |
+| Beacon dot can't be moved | Switch it off and on in ⚙. The app also replaces it by itself if it stops responding (logged as `Beacon dot not responding`) |
 | "No audio on MASTER" warning | Nobody is speaking or the MASTER fader is down. Raise `silenceWarnSeconds` or switch meters off if not needed |
 
 ## Reliability and security
 
 - **Close protection**: while recording or during an interview, closing the app asks *Keep watching / Quit anyway*
-- **Crash recovery**: the display reloads itself if it crashes or hangs; errors are logged
+- **Crash recovery**: the display reloads itself if it crashes or hangs; errors are logged. The beacon dot is
+  checked every 15 s and replaced (same place, same size) if it stops responding
+- **Long sessions**: the ATEM library leaves a little memory behind while audio meters are on (about 10 MB per hour).
+  The app gives it back by quietly renewing the ATEM connection every 3 hours, **only while nothing is recording**
+  (invisible, takes a few milliseconds). The log shows memory use per part of the app every 30 minutes (`MEM`)
 - **Single instance**: starting the app again just brings the existing window to the front
 - **Clock corrections** (time sync) don't make the timers jump
 - **No internet access**: the app only talks to the ATEM on your local network (UDP 9910). No telemetry.

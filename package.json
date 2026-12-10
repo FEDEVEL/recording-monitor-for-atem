@@ -1,6 +1,6 @@
 {
   "name": "recording-monitor-for-atem",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "Recording monitor for Blackmagic ATEM switchers: shows recording status and alerts you when recording stops",
   "main": "main.js",
   "scripts": {
@@ -30,6 +30,7 @@
       "preload.js",
       "beacon.js",
       "beacon-preload.js",
+      "beacon-check.js",
       "frame.js",
       "renderer/**",
       "package.json",
